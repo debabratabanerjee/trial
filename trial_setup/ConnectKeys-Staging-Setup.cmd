@@ -11,10 +11,16 @@ param([string]$LaunchDir = "", [string]$CmdPath = "", [string]$InputPath = "")
 
 $ErrorActionPreference = "Stop"
 $env:WSL_UTF8 = "1"
+$script:DebugLogPath = Join-Path $env:TEMP ("ck-staging-debug-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".log")
+try { Start-Transcript -Path $script:DebugLogPath -Force | Out-Null } catch { }
 
 function Write-Step($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 function Write-Ok($msg) { Write-Host "[OK] $msg" -ForegroundColor Green }
 function Write-Warn($msg) { Write-Host "[WARN] $msg" -ForegroundColor Yellow }
+function Write-Dbg($msg) { Write-Host "[DEBUG] $msg" -ForegroundColor DarkGray }
+
+Write-Dbg "Debug log started: $script:DebugLogPath"
+Write-Dbg "LaunchDir=$LaunchDir | CmdPath=$CmdPath | InputPath=$InputPath | User=$env:USERNAME | OS=$((Get-CimInstance Win32_OperatingSystem).Caption)"
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -358,6 +364,30 @@ $ErrorActionPreference = "Continue"
 $ipv4Script | wsl -d Ubuntu -u root -- bash -c "tr -d '\r' | bash -s"
 $ErrorActionPreference = $prevEap
 
+Write-Step "4b. WSL Network & Docker Debug Diagnostics"
+$diagScript = @'
+echo "--- WSL Kernel & IPv6 state ---"
+uname -a
+sysctl net.ipv6.conf.all.disable_ipv6 net.ipv6.conf.default.disable_ipv6 net.ipv6.conf.lo.disable_ipv6 2>&1 || true
+echo "--- /etc/sysctl.d/99-ck-ipv4.conf ---"
+cat /etc/sysctl.d/99-ck-ipv4.conf 2>&1 || true
+echo "--- /etc/gai.conf precedence ---"
+grep precedence /etc/gai.conf 2>&1 || true
+echo "--- /etc/resolv.conf ---"
+cat /etc/resolv.conf 2>&1 || true
+echo "--- IPv4 routes & IPv6 addresses ---"
+ip -4 route 2>&1 || true
+ip -6 addr 2>&1 || true
+echo "--- Connectivity probe to auth.docker.io ---"
+curl -sS -o /dev/null -w "default: http=%{http_code} remote_ip=%{remote_ip} time=%{time_total}s err=%{errormsg}\n" --max-time 8 https://auth.docker.io/v2/ 2>&1 || true
+curl -4 -sS -o /dev/null -w "ipv4:    http=%{http_code} remote_ip=%{remote_ip} time=%{time_total}s err=%{errormsg}\n" --max-time 8 https://auth.docker.io/v2/ 2>&1 || true
+echo "--- Docker daemon status ---"
+docker version 2>&1 || true
+'@ -replace "`r`n", "`n"
+$prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+$diagScript | wsl -d Ubuntu -u root -- bash -c "tr -d '\r' | bash -s"
+$ErrorActionPreference = $prevEap
+
 Write-Host "Ensuring Docker Engine is running inside WSL..."
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -435,8 +465,19 @@ wsl -d Ubuntu -u root -- bash -c "set -e; mkdir -p /opt/ck-app; find /opt/ck-app
 if ($LASTEXITCODE -ne 0) { throw "Failed to sync files into /opt/ck-app inside WSL." }
 
 # Keep project name 'ck-app' so existing Postgres/MinIO data volumes are preserved
+Write-Dbg "Running: docker compose -p ck-app -f docker-compose.yml -f docker-compose.staging-fast.yml up -d --build --force-recreate"
 wsl -d Ubuntu -u root -- bash -c "cd '$wslApp' && docker compose -p ck-app -f docker-compose.yml -f docker-compose.staging-fast.yml up -d --build --force-recreate"
-if ($LASTEXITCODE -ne 0) { throw "docker compose up failed." }
+if ($LASTEXITCODE -ne 0) {
+    Write-Warn "docker compose up failed (exit $LASTEXITCODE). Collecting debug diagnostics..."
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    wsl -d Ubuntu -u root -- bash -c "cd '$wslApp' && echo '--- compose ps ---' && docker compose -p ck-app ps -a && echo '--- compose logs ---' && docker compose -p ck-app logs --tail 40 && echo '--- dockerd logs ---' && (journalctl -u docker -n 40 --no-pager 2>/dev/null || tail -n 40 /var/log/docker.log 2>/dev/null || true)"
+    $ErrorActionPreference = $prevEap
+    try { Stop-Transcript | Out-Null } catch { }
+    if (Test-Path $targetDir) { Copy-Item $script:DebugLogPath (Join-Path $targetDir "staging-debug-latest.log") -Force -ErrorAction SilentlyContinue }
+    Write-Host "Full debug log saved at: $script:DebugLogPath" -ForegroundColor Yellow
+    if (Test-Path "$targetDir\staging-debug-latest.log") { Write-Host "Also copied to: $targetDir\staging-debug-latest.log" -ForegroundColor Yellow }
+    throw "docker compose up failed."
+}
 
 Write-Host "Waiting for backend (8000) and frontend (3000) to respond..."
 $beReady = $false
@@ -455,8 +496,14 @@ for ($i = 1; $i -le 36; $i++) {
         } catch { }
     }
     if ($beReady -and $feReady) { break }
-    Write-Host "  still starting... ($($i * 5)s)"
+    Write-Host "  still starting... ($($i * 5)s) [backend=$beReady, frontend=$feReady]"
     Start-Sleep -Seconds 5
+}
+if (-not ($beReady -and $feReady)) {
+    Write-Warn "One or more services did not pass HTTP check within 180s. Dumping container status & logs:"
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    wsl -d Ubuntu -u root -- bash -c "cd '$wslApp' && docker compose -p ck-app ps -a && docker compose -p ck-app logs --tail 30 backend frontend"
+    $ErrorActionPreference = $prevEap
 }
 
 # Wait loop above; seeding below
@@ -549,6 +596,13 @@ Write-Host "============================================================" -Foreg
 Write-Host " ConnectKeys Staging (Fast Mode) is LIVE at: http://localhost:3000" -ForegroundColor Green
 Write-Host " (Backend API: http://localhost:8000/docs)" -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Green
+try { Stop-Transcript | Out-Null } catch { }
+if (Test-Path $targetDir) {
+    Copy-Item $script:DebugLogPath (Join-Path $targetDir "staging-debug-latest.log") -Force -ErrorAction SilentlyContinue
+    Write-Dbg "Debug log saved to: $targetDir\staging-debug-latest.log"
+} else {
+    Write-Dbg "Debug log saved to: $script:DebugLogPath"
+}
 $open = Read-Host "Open http://localhost:3000 in browser now? (Y/n)"
 if ($open -eq "" -or $open -match '^[Yy]') {
     Start-Process "http://localhost:3000"
