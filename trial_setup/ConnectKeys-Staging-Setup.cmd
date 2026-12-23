@@ -348,17 +348,35 @@ if (-not $hasDocker) {
 }
 
 Write-Host "Configuring IPv4-only Docker networking in WSL (prevents IPv6 unreachable errors)..."
-$ipv4Script = @"
+$ipv4Script = @'
 set -e
 sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 net.ipv6.conf.lo.disable_ipv6=1 >/dev/null 2>&1 || true
 if ! grep -q '^precedence ::ffff:0:0/96  100' /etc/gai.conf 2>/dev/null; then
   echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
 fi
+need_restart=0
 if ! grep -q 'all.disable_ipv6=1' /etc/sysctl.d/99-ck-ipv4.conf 2>/dev/null; then
   printf 'net.ipv6.conf.all.disable_ipv6=1\nnet.ipv6.conf.default.disable_ipv6=1\nnet.ipv6.conf.lo.disable_ipv6=1\n' > /etc/sysctl.d/99-ck-ipv4.conf
-  systemctl restart docker >/dev/null 2>&1 || service docker restart >/dev/null 2>&1 || true
+  need_restart=1
 fi
-"@ -replace "`r`n", "`n"
+# Force Go's dockerd & containerd to use glibc getaddrinfo (respects disable_ipv6 + gai.conf instead of pure-Go AAAA queries)
+for svc in docker containerd; do
+  dir="/etc/systemd/system/${svc}.service.d"
+  mkdir -p "$dir"
+  if ! grep -q 'GODEBUG=netdns=cgo' "$dir/ck-ipv4.conf" 2>/dev/null; then
+    printf '[Service]\nEnvironment="GODEBUG=netdns=cgo"\n' > "$dir/ck-ipv4.conf"
+    need_restart=1
+  fi
+done
+if [ -f /etc/default/docker ] && ! grep -q 'GODEBUG=netdns=cgo' /etc/default/docker 2>/dev/null; then
+  echo 'export GODEBUG=netdns=cgo' >> /etc/default/docker
+  need_restart=1
+fi
+if [ "$need_restart" -eq 1 ]; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl restart containerd docker >/dev/null 2>&1 || service docker restart >/dev/null 2>&1 || true
+fi
+'@ -replace "`r`n", "`n"
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 $ipv4Script | wsl -d Ubuntu -u root -- bash -c "tr -d '\r' | bash -s"
@@ -378,10 +396,13 @@ cat /etc/resolv.conf 2>&1 || true
 echo "--- IPv4 routes & IPv6 addresses ---"
 ip -4 route 2>&1 || true
 ip -6 addr 2>&1 || true
-echo "--- Connectivity probe to auth.docker.io ---"
-curl -sS -o /dev/null -w "default: http=%{http_code} remote_ip=%{remote_ip} time=%{time_total}s err=%{errormsg}\n" --max-time 8 https://auth.docker.io/v2/ 2>&1 || true
-curl -4 -sS -o /dev/null -w "ipv4:    http=%{http_code} remote_ip=%{remote_ip} time=%{time_total}s err=%{errormsg}\n" --max-time 8 https://auth.docker.io/v2/ 2>&1 || true
-echo "--- Docker daemon status ---"
+echo "--- Connectivity probe to Docker Hub ---"
+curl -sS -o /dev/null -w "auth default:     http=%{http_code} remote_ip=%{remote_ip} time=%{time_total}s err=%{errormsg}\n" --max-time 8 https://auth.docker.io/v2/ 2>&1 || true
+curl -4 -sS -o /dev/null -w "auth ipv4:        http=%{http_code} remote_ip=%{remote_ip} time=%{time_total}s err=%{errormsg}\n" --max-time 8 https://auth.docker.io/v2/ 2>&1 || true
+curl -sS -o /dev/null -w "registry default: http=%{http_code} remote_ip=%{remote_ip} time=%{time_total}s err=%{errormsg}\n" --max-time 8 https://registry-1.docker.io/v2/ 2>&1 || true
+curl -4 -sS -o /dev/null -w "registry ipv4:    http=%{http_code} remote_ip=%{remote_ip} time=%{time_total}s err=%{errormsg}\n" --max-time 8 https://registry-1.docker.io/v2/ 2>&1 || true
+echo "--- Docker daemon status & env ---"
+systemctl show docker --property=Environment 2>&1 || true
 docker version 2>&1 || true
 '@ -replace "`r`n", "`n"
 $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
@@ -470,7 +491,7 @@ wsl -d Ubuntu -u root -- bash -c "cd '$wslApp' && docker compose -p ck-app -f do
 if ($LASTEXITCODE -ne 0) {
     Write-Warn "docker compose up failed (exit $LASTEXITCODE). Collecting debug diagnostics..."
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    wsl -d Ubuntu -u root -- bash -c "cd '$wslApp' && echo '--- compose ps ---' && docker compose -p ck-app ps -a && echo '--- compose logs ---' && docker compose -p ck-app logs --tail 40 && echo '--- dockerd logs ---' && (journalctl -u docker -n 40 --no-pager 2>/dev/null || tail -n 40 /var/log/docker.log 2>/dev/null || true)"
+    wsl -d Ubuntu -u root -- bash -c "cd '$wslApp' && echo '--- compose ps ---' && docker compose -p ck-app ps -a && echo '--- compose logs ---' && docker compose -p ck-app logs --tail 40 && echo '--- dockerd & containerd logs ---' && (journalctl -u containerd -u docker -n 50 --no-pager 2>/dev/null || tail -n 40 /var/log/docker.log 2>/dev/null || true)"
     $ErrorActionPreference = $prevEap
     try { Stop-Transcript | Out-Null } catch { }
     if (Test-Path $targetDir) { Copy-Item $script:DebugLogPath (Join-Path $targetDir "staging-debug-latest.log") -Force -ErrorAction SilentlyContinue }
