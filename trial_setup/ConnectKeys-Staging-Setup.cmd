@@ -486,8 +486,30 @@ wsl -d Ubuntu -u root -- bash -c "set -e; mkdir -p /opt/ck-app; find /opt/ck-app
 if ($LASTEXITCODE -ne 0) { throw "Failed to sync files into /opt/ck-app inside WSL." }
 
 # Keep project name 'ck-app' so existing Postgres/MinIO data volumes are preserved
+# Pre-pull Dockerfile base images with retries (a single failed Docker Hub request aborts the whole build)
+$pullScript = @'
+cd /opt/ck-app || exit 0
+images=$(awk 'toupper($1)=="FROM" { i=2; while ($i ~ /^--/) i++; if ($i ~ /[:@]/ && $i !~ /\$/) print $i }' backend/Dockerfile frontend/Dockerfile | tr -d '\r' | sort -u)
+for img in $images; do
+  for n in 1 2 3 4 5; do
+    docker pull "$img" </dev/null && break
+    echo "Pull of $img failed (attempt $n of 5)."
+    [ "$n" -lt 5 ] && sleep $((n * 3))
+  done
+done
+'@ -replace "`r`n", "`n"
+Write-Host "Downloading base images..."
+$prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+$pullScript | wsl -d Ubuntu -u root -- bash -c "tr -d '\r' | bash -s"
+$ErrorActionPreference = $prevEap
+
 Write-Dbg "Running: docker compose -p ck-app -f docker-compose.yml -f docker-compose.staging-fast.yml up -d --build --force-recreate"
-wsl -d Ubuntu -u root -- bash -c "cd '$wslApp' && docker compose -p ck-app -f docker-compose.yml -f docker-compose.staging-fast.yml up -d --build --force-recreate"
+for ($attempt = 1; $attempt -le 3; $attempt++) {
+    wsl -d Ubuntu -u root -- bash -c "cd '$wslApp' && docker compose -p ck-app -f docker-compose.yml -f docker-compose.staging-fast.yml up -d --build --force-recreate"
+    if ($LASTEXITCODE -eq 0 -or $attempt -eq 3) { break }
+    Write-Warn "docker compose up failed (attempt $attempt of 3). Retrying in 10s..."
+    Start-Sleep -Seconds 10
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Warn "docker compose up failed (exit $LASTEXITCODE). Collecting debug diagnostics..."
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
