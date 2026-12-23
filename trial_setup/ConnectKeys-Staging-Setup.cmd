@@ -341,6 +341,12 @@ if (-not $hasDocker) {
     Write-Ok "Docker Engine CLI installed."
 }
 
+Write-Host "Configuring IPv4 preference in WSL (prevents Docker Hub IPv6 unreachable errors)..."
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+wsl -d Ubuntu -u root -- bash -c "set -e; changed=0; if ! grep -q '^precedence ::ffff:0:0/96  100' /etc/gai.conf 2>/dev/null; then echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf; changed=1; fi; sysctl -w net.ipv6.conf.eth0.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true; if [ ! -f /etc/sysctl.d/99-ck-ipv4.conf ]; then printf 'net.ipv6.conf.eth0.disable_ipv6=1\nnet.ipv6.conf.default.disable_ipv6=1\n' > /etc/sysctl.d/99-ck-ipv4.conf; changed=1; fi; if [ `$changed -eq 1 ]; then (service docker restart >/dev/null 2>&1 || systemctl restart docker >/dev/null 2>&1 || true); fi"
+$ErrorActionPreference = $prevEap
+
 Write-Host "Ensuring Docker Engine is running inside WSL..."
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
